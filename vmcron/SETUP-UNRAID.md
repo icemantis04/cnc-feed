@@ -120,3 +120,36 @@ Nothing. Logs also collect in `/mnt/user/appdata/cnc-feed/feed.log` if you ever
 want history. Builder improvements land automatically (the daemon refreshes the
 build script from the repo before each run). Don't restart the container
 repeatedly for fun — TNS likes exactly one polite visitor a day.
+
+---
+
+## Update 19/12/2026 — add the COBS comet feed (2 minutes)
+
+The same container now also fetches comet brightness from COBS once a day and
+publishes `cobs_comets.json` (release `cobs-feed`). Nothing new to set up: same
+token, same container. You only swap in the new runner script and restart.
+
+1. Unraid web interface → **terminal icon** (`>_`).
+2. Type these lines **one at a time**, pressing Enter after each
+   (the terminal mangles long pastes):
+
+```bash
+cd /mnt/user/appdata/cnc-feed
+U=https://raw.githubusercontent.com
+U=$U/icemantis04/cnc-feed/main
+wget -O feed_daemon.py $U/vmcron/feed_daemon.py
+chown 99:100 feed_daemon.py
+grep -c COBS feed_daemon.py
+```
+
+   The last line should print a number bigger than 0 (the new script is in).
+3. **Docker** tab → click the `cnc-feed` icon → **Restart**.
+4. A restart runs both feeds straight away. After a minute, back in the terminal:
+
+```bash
+tail -n 12 feed.log
+```
+
+   You want to see `published cobs_comets.json (… comets) to release cobs-feed`.
+   If it says `COBS: RUN FAILED` or `no fresh feed`, send Ed the lines; the app
+   carries on with its own brightness estimate meanwhile, so nothing breaks.

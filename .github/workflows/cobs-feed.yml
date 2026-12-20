@@ -1,0 +1,45 @@
+# Daily comet brightness feed for Clear Night Coach (public feed repo).
+# Pulls the COBS Comet List API once a day (Jure Zakrajsek's OK, email 19/12/2026:
+# once a day is plenty, COBS updates daily) and publishes cobs_comets.json as a
+# RELEASE ASSET at a stable, anonymously-downloadable URL the app fetches:
+#   https://github.com/icemantis04/cnc-feed/releases/download/cobs-feed/cobs_comets.json
+# A failed fetch keeps the last published asset (no failure email). No secrets needed.
+# The DAILY run happens on Cy's Unraid box (vmcron/feed_daemon.py, Cy 19/12/2026), so
+# this workflow is a MANUAL-ONLY fallback with no schedule: COBS must never be asked
+# twice a day. Don't run it by hand more than needed: every run is a request to COBS.
+
+name: COBS feed (manual fallback)
+
+on:
+  workflow_dispatch: {}        # manual only; the Unraid daemon does the daily run
+
+permissions:
+  contents: write              # to create/update the release asset
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build cobs_comets.json from COBS
+        run: |
+          rm -f cobs_comets.json
+          python build_cobs_feed.py --out cobs_comets.json
+
+      - name: Publish as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f cobs_comets.json ]; then
+            echo "No fresh feed this run (COBS unavailable) -- keeping the last published asset."
+            exit 0
+          fi
+          gh release view cobs-feed >/dev/null 2>&1 \
+            || gh release create cobs-feed --title "COBS comet brightness feed" \
+                 --notes "Daily comet current/peak magnitudes from COBS (cobs.si), used with the COBS administrator's permission. Auto-updated."
+          gh release upload cobs-feed cobs_comets.json --clobber

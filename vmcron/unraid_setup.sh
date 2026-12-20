@@ -24,7 +24,7 @@ cat > "$TEMPLATE" <<'EOF'
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Overview>Clear Night Coach supernova feed - pulls TNS daily at 01:45 UT and publishes to GitHub. Outbound only, no ports.</Overview>
+  <Overview>Clear Night Coach supernova feed - pulls TNS and COBS daily at 01:45 UT and publishes to GitHub. Outbound only, no ports.</Overview>
   <Category>Other:</Category>
   <ExtraParams>--user 99:100 --memory=256m --pids-limit=64 --security-opt no-new-privileges</ExtraParams>
   <PostArgs>python3 /work/feed_daemon.py</PostArgs>

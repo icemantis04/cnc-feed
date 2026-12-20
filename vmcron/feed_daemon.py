@@ -1,6 +1,11 @@
 """
-feed_daemon.py -- run the SN feed builder from Cy's Unraid box instead of GitHub Actions.
-=========================================================================================
+feed_daemon.py -- run the SN and COBS feed builders from Cy's Unraid box, not GitHub Actions.
+=============================================================================================
+COBS (added 19/12/2026, Cy's call): the daily comet brightness feed runs here too, so COBS
+sees ONE polite request a day from a home IP (Jure Zakrajsek's OK, email 19/12/2026). Each
+feed is its own job: one failing never stops the other. The COBS GitHub workflow is a
+manual-only fallback (no schedule), so COBS is never asked twice a day.
+
 WHY: TNS 403-blocks GitHub's datacenter IP ranges (every cloud runner looks like a
 scraper to their nginx), so the Actions cron has been publish-frozen since 2026-07-20.
 A residential IP making ONE polite pull a day is exactly the client TNS is fine with --
@@ -40,16 +45,35 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 REPO = "icemantis04/cnc-feed"
-RAW_BUILDER_URL = f"https://raw.githubusercontent.com/{REPO}/main/build_sn_feed.py"
-RELEASE_TAG = "sn-feed"
-ASSET_NAME = "bright_sne.json"
 API = "https://api.github.com"
 UPLOADS = "https://uploads.github.com"
 
 WORK = os.path.dirname(os.path.abspath(__file__))          # /work in the container
-BUILDER = os.path.join(WORK, "build_sn_feed.py")
-OUT = os.path.join(WORK, ASSET_NAME)
 LOG = os.path.join(WORK, "feed.log")
+
+# one entry per feed; `sanity` = a string the real builder always contains (not an error page)
+JOBS = [
+    {"name": "SN", "builder": "build_sn_feed.py", "sanity": "def filter_feed",
+     "tag": "sn-feed", "asset": "bright_sne.json", "count_key": "supernovae",
+     "title": "Bright supernova feed", "notes": "Auto-updated daily."},
+    {"name": "COBS", "builder": "build_cobs_feed.py", "sanity": "def fitted",
+     "tag": "cobs-feed", "asset": "cobs_comets.json", "count_key": "comets",
+     "title": "COBS comet brightness feed",
+     "notes": ("Daily comet current/peak magnitudes from COBS (cobs.si), used with the "
+               "COBS administrator's permission. Auto-updated.")},
+]
+
+
+def _raw_url(job):
+    return f"https://raw.githubusercontent.com/{REPO}/main/{job['builder']}"
+
+
+def _builder(job):
+    return os.path.join(WORK, job["builder"])
+
+
+def _out(job):
+    return os.path.join(WORK, job["asset"])
 
 RUN_UTC_HOUR = int(os.environ.get("RUN_UTC_HOUR", "1"))
 RUN_UTC_MIN = int(os.environ.get("RUN_UTC_MIN", "45"))
@@ -81,70 +105,92 @@ def _gh_request(url, token, method="GET", data=None, content_type=None):
     return json.loads(body) if body else None
 
 
-def refresh_builder():
+def refresh_builder(job):
     """Best-effort: pull the latest builder from main; keep the cached copy on failure."""
+    builder = _builder(job)
     try:
-        with urllib.request.urlopen(RAW_BUILDER_URL, timeout=HTTP_TIMEOUT) as r:
+        with urllib.request.urlopen(_raw_url(job), timeout=HTTP_TIMEOUT) as r:
             text = r.read().decode("utf-8")
-        if "def filter_feed" not in text:                  # sanity: not an error page
+        if job["sanity"] not in text:                      # sanity: not an error page
             raise ValueError("downloaded builder failed sanity check")
-        tmp = BUILDER + ".tmp"
+        tmp = builder + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, BUILDER)                           # atomic
-        log("builder refreshed from main")
+        os.replace(tmp, builder)                           # atomic
+        log(f"{job['name']}: builder refreshed from main")
     except Exception as e:
-        if os.path.exists(BUILDER):
-            log(f"builder refresh failed ({e}); running the cached copy")
+        if os.path.exists(builder):
+            log(f"{job['name']}: builder refresh failed ({e}); running the cached copy")
         else:
             raise                                          # first run with no cache: real error
 
 
-def run_builder():
+def run_builder(job):
     """Run the builder exactly like CI: remove the output first so a file exists ONLY
-    if this run freshly built one (soft-exit on TNS block => no file => no publish)."""
+    if this run freshly built one (soft-exit on a blocked/failed source => no file =>
+    no publish)."""
+    out = _out(job)
     try:
-        os.remove(OUT)
+        os.remove(out)
     except FileNotFoundError:
         pass
-    proc = subprocess.run([sys.executable, BUILDER, "--out", OUT],
+    proc = subprocess.run([sys.executable, _builder(job), "--out", out],
                           cwd=WORK, capture_output=True, text=True, timeout=1800)
     for stream in (proc.stdout, proc.stderr):
         for ln in (stream or "").strip().splitlines():
-            log(f"  builder: {ln}")
+            log(f"  {job['name']} builder: {ln}")
     if proc.returncode != 0:
-        log(f"builder exited {proc.returncode} -- no publish this run")
+        log(f"{job['name']}: builder exited {proc.returncode} -- no publish this run")
         return False
-    return os.path.exists(OUT)
+    return os.path.exists(out)
 
 
-def publish():
-    """Replace the sn-feed release asset with the freshly built file (clobber)."""
+def _release(job, token):
+    """The job's release; created on first use (the COBS one didn't exist yet)."""
+    try:
+        return _gh_request(f"{API}/repos/{REPO}/releases/tags/{job['tag']}", token)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    log(f"{job['name']}: release {job['tag']} missing -- creating it")
+    body = json.dumps({"tag_name": job["tag"], "target_commitish": "main",
+                       "name": job["title"], "body": job["notes"]}).encode("utf-8")
+    return _gh_request(f"{API}/repos/{REPO}/releases", token, method="POST",
+                       data=body, content_type="application/json")
+
+
+def publish(job):
+    """Replace the job's release asset with the freshly built file (clobber)."""
     token = os.environ["GH_FEED_TOKEN"]
-    rel = _gh_request(f"{API}/repos/{REPO}/releases/tags/{RELEASE_TAG}", token)
+    rel = _release(job, token)
     for asset in rel.get("assets", []):
-        if asset["name"] == ASSET_NAME:
+        if asset["name"] == job["asset"]:
             _gh_request(f"{API}/repos/{REPO}/releases/assets/{asset['id']}",
                         token, method="DELETE")
-    with open(OUT, "rb") as f:
+    with open(_out(job), "rb") as f:
         payload = f.read()
-    _gh_request(f"{UPLOADS}/repos/{REPO}/releases/{rel['id']}/assets?name={ASSET_NAME}",
+    _gh_request(f"{UPLOADS}/repos/{REPO}/releases/{rel['id']}/assets?name={job['asset']}",
                 token, method="POST", data=payload, content_type="application/json")
-    n = len(json.loads(payload.decode("utf-8")).get("supernovae", []))
-    log(f"published {ASSET_NAME} ({n} supernovae) to release {RELEASE_TAG}")
+    n = len(json.loads(payload.decode("utf-8")).get(job["count_key"], []))
+    log(f"published {job['asset']} ({n} {job['count_key']}) to release {job['tag']}")
+
+
+def run_job(job):
+    try:
+        refresh_builder(job)
+        if run_builder(job):
+            publish(job)
+        else:
+            log(f"{job['name']}: no fresh feed this run (source unavailable or nothing "
+                "to heal) -- last-good asset stays published")
+    except Exception as e:
+        log(f"{job['name']}: RUN FAILED: {type(e).__name__}: {e}")
 
 
 def run_once():
     log("--- feed run starting")
-    try:
-        refresh_builder()
-        if run_builder():
-            publish()
-        else:
-            log("no fresh feed this run (TNS unavailable or nothing to heal) -- "
-                "last-good asset stays published")
-    except Exception as e:
-        log(f"RUN FAILED: {type(e).__name__}: {e}")
+    for job in JOBS:                                       # each on its own: one failing
+        run_job(job)                                       # never stops the next
     log("--- feed run done")
 
 
